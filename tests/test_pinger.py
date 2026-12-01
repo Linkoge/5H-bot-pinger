@@ -43,7 +43,7 @@ def test_commands_use_isolation_and_correct_modes(tmp_path):
     default = pinger.command_for(pinger.Provider("claude", True, "claude", ""), tmp_path)
     assert "--model" not in default and "--effort" not in default
     assert pinger.command_for(pinger.Provider("claude", True, "claude", "", "high"), tmp_path)[2:4] == ["--effort", "high"]
-    codex = pinger.command_for(pinger.Provider("codex", True, "codex", "luna"), tmp_path)
+    codex = pinger.command_for(pinger.Provider("codex", True, "codex", "luna", "low"), tmp_path)
     assert "--ephemeral" in codex and "--sandbox" in codex and "read-only" in codex
     assert "--cd" in codex and str(tmp_path) in codex
     assert codex[codex.index("--model") + 1] == "luna"
