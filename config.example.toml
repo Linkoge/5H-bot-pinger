@@ -2,6 +2,7 @@
 start_time = "07:00"
 gap_minutes = 302
 pings_per_day = 3
+night_cutoff = "02:00" # no ping (scheduled, catch-up or retry) starts from this time until start_time
 timezone = "local" # or an IANA name such as "Europe/Tbilisi"
 log_file = "pinger.log"
 state_file = ".pinger-state.json"

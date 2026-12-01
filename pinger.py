@@ -21,12 +21,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 PROMPT = "In one sentence, what is the capital of France?"
 TIMEOUT_SECONDS = 60
-RETRY_SECONDS = 300
-MAX_ATTEMPTS = 6
+RETRY_SECONDS = 60  # a failed ping is retried every minute until it succeeds or the night cutoff arrives
 TICK_SECONDS = 20
 REASON_LIMIT = 150
 WINDOW = timedelta(hours=5)  # length of a subscription usage window
-RESET_DELAY = timedelta(seconds=90)  # ping this long after a window's reset (1-2 minutes)
+RESET_DELAY = timedelta(minutes=1)  # ping this long after a window's reset
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 USAGE_TIMEOUT_SECONDS = 20
 SESSION_LOOKBACK = timedelta(hours=36)
@@ -54,6 +53,7 @@ class Config:
     log_file: Path
     state_file: Path
     window_source: str = "auto"
+    night_cutoff: dtime = dtime(2, 0)  # no ping starts from this time until start_time
 
 
 def load_config(path: Path) -> Config:
@@ -78,8 +78,9 @@ def load_config(path: Path) -> Config:
     source = str(raw.get("window_source", "auto"))
     if source not in WINDOW_SOURCES:
         raise ValueError(f"window_source must be one of {', '.join(WINDOW_SOURCES)}")
+    cutoff = dtime.fromisoformat(str(raw.get("night_cutoff", "02:00")))
     return Config(start, gap, count, zone, tuple(providers), Path(raw.get("log_file", "pinger.log")),
-                  Path(raw.get("state_file", ".pinger-state.json")), source)
+                  Path(raw.get("state_file", ".pinger-state.json")), source, cutoff)
 
 
 def timezone_for(config: Config):
@@ -101,6 +102,23 @@ def schedule_for(day: date, config: Config) -> list[datetime]:
     zone = timezone_for(config)
     start = datetime.combine(day, config.start_time, tzinfo=zone)
     return [start + timedelta(minutes=config.gap_minutes * i) for i in range(config.pings_per_day)]
+
+
+def _seconds(value) -> int:
+    return value.hour * 3600 + value.minute * 60 + value.second
+
+
+def in_night(moment: datetime, config: Config) -> bool:
+    """True from the night cutoff (default 02:00) until the day's start time (default 07:00), local time."""
+    local = moment.astimezone(timezone_for(config))
+    span = (_seconds(config.start_time) - _seconds(config.night_cutoff)) % 86400
+    return (_seconds(local) - _seconds(config.night_cutoff)) % 86400 < span
+
+
+def next_day_start(moment: datetime, config: Config) -> datetime:
+    """First start_time strictly after `moment`."""
+    today = moment.astimezone(timezone_for(config)).date()
+    return min(s for off in (-1, 0, 1) for s in [schedule_for(today + timedelta(days=off), config)[0]] if s > moment)
 
 
 def command_for(provider: Provider, workdir: Path) -> list[str]:
@@ -181,27 +199,35 @@ def make_logger(path: Path) -> logging.Logger:
     return logger
 
 
-def perform_provider(provider: Provider, logger: logging.Logger, sleep=time.sleep, clock=_now) -> datetime | None:
-    """Run one retry round; return the success time, or None when every attempt failed."""
-    for attempt in range(1, MAX_ATTEMPTS + 1):
+def perform_provider(provider: Provider, logger: logging.Logger, sleep=time.sleep, clock=_now,
+                     allowed=lambda moment: True) -> datetime | None:
+    """Ping until it succeeds, retrying every RETRY_SECONDS; give up only when `allowed(now)` turns false (night cutoff).
+
+    The first attempt always runs (the caller decided it is due); every retry first checks `allowed`.
+    """
+    attempt = 0
+    while True:
+        attempt += 1
         try:
             if run_one(provider, logger):
                 return clock()
         except Exception as exc:
             logger.info("%s %s unexpected %s", _now().isoformat(timespec="seconds"), provider.name, type(exc).__name__)
-        if attempt < MAX_ATTEMPTS:
-            sleep(RETRY_SECONDS)
-    logger.info("%s %s skipped after %s attempts", _now().isoformat(timespec="seconds"), provider.name, MAX_ATTEMPTS)
-    return None
+        sleep(RETRY_SECONDS)
+        if not allowed(clock()):
+            logger.info("%s %s dropped after %s attempts: night cutoff", clock().isoformat(timespec="seconds"),
+                        provider.name, attempt)
+            return None
 
 
-def perform(providers: tuple[Provider, ...], logger: logging.Logger, sleep=time.sleep, clock=_now) -> dict[str, datetime]:
+def perform(providers: tuple[Provider, ...], logger: logging.Logger, sleep=time.sleep, clock=_now,
+            allowed=lambda moment: True) -> dict[str, datetime]:
     """Ping every enabled provider; returns {provider name: success time} for the ones that worked."""
     # Each provider retries on its own thread so a failing one never delays another.
     results: dict[str, datetime] = {}
 
     def work(provider: Provider) -> None:
-        done = perform_provider(provider, logger, sleep, clock)
+        done = perform_provider(provider, logger, sleep, clock, allowed)
         if done is not None:
             results[provider.name] = done
 
@@ -418,40 +444,30 @@ class WindowTracker:
                                     f"{expected.astimezone(zone):%H:%M}")
 
 
-def active_period(day: date, config: Config) -> tuple[list[datetime], datetime]:
-    """Slots of a day and the end of its active period (last slot + gap)."""
-    slots = schedule_for(day, config)
-    return slots, slots[-1] + timedelta(minutes=config.gap_minutes)
-
-
 def next_ping(now: datetime, config: Config, last_success: datetime | None = None,
               last_attempt: datetime | None = None, window_reset: datetime | None = None) -> datetime | None:
     """When the next ping is planned (a time <= now means due immediately).
 
-    Inside an active period (first slot until last slot + gap) the next ping is
-    max(next slot, last successful ping + gap); the next slot is the first one
-    after the last success or failed round. If a window opened by other use is
-    still open then (`window_reset`), the ping waits until RESET_DELAY after its
-    reset. No ping is planned whose window would still be open at the next day's
-    start. Returns None when nothing is left.
+    The next ping is max(next slot, last successful ping + gap); the next slot is the first one after the last
+    success or attempt. If a window opened by other use is still open then (`window_reset`), the ping waits until
+    RESET_DELAY after its reset. A ping that would start between the night cutoff and the start time is moved to the
+    next start time.
     """
     gap = timedelta(minutes=config.gap_minutes)
     marks = [t for t in (last_success, last_attempt) if t is not None]
     ref = max(marks) if marks else None
     today = now.astimezone(timezone_for(config)).date()
-    best = None
-    for offset in (-1, 0, 1):
-        slots, end = active_period(today + timedelta(days=offset), config)
-        later = [s for s in slots if ref is None or s > ref]
-        if end <= now or not later:
-            continue
-        target = later[0] if last_success is None else max(later[0], last_success + gap)
-        if window_reset is not None and window_reset + RESET_DELAY > max(target, now):
-            target = window_reset + RESET_DELAY
-        next_start = schedule_for(today + timedelta(days=offset + 1), config)[0]
-        if target < end and target + WINDOW <= next_start and (best is None or target < best):
-            best = target
-    return best
+    slots = sorted(s for off in (-1, 0, 1) for s in schedule_for(today + timedelta(days=off), config))
+    later = [s for s in slots if ref is None or s > ref]
+    if not later:
+        return None
+    target = later[0] if last_success is None else max(later[0], last_success + gap)
+    if window_reset is not None and window_reset + RESET_DELAY > max(target, now):
+        target = window_reset + RESET_DELAY
+    fire = max(target, now)
+    if in_night(fire, config):
+        target = next_day_start(fire, config)
+    return target
 
 
 def projected_pings(now: datetime, config: Config, last_success: datetime | None,
@@ -528,7 +544,7 @@ def scheduler(config: Config, logger: logging.Logger, clock=_now, sleep=time.sle
                 for provider in due:
                     mark(state, provider.name, "last_attempt", now)
                 write_state(config.state_file, state)
-                results = perform(tuple(due), logger, sleep, clock)
+                results = perform(tuple(due), logger, sleep, clock, lambda moment: not in_night(moment, config))
                 record_results(config.state_file, results)
                 if "claude" in results and windows.applies("claude"):
                     windows.verify_ping(results["claude"], clock(), read_state(config.state_file))
@@ -558,7 +574,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         logger = make_logger(config.log_file)
         if args.command == "ping-now":
-            results = perform(config.providers, logger)
+            results = perform(config.providers, logger, allowed=lambda moment: not in_night(moment, config))
             record_results(config.state_file, results)
             if "claude" in results and config.window_source != "off":
                 WindowTracker(config, logger).verify_ping(results["claude"], _now(), read_state(config.state_file))

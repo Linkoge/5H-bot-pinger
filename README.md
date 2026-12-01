@@ -14,17 +14,19 @@ Set one daily start time, a gap (302 minutes by default: five hours plus a two-m
 
 Each enabled provider gets one non-interactive request with the short, ordinary question prompt (`In one sentence, what is the capital of France?`). Claude uses the CLI's default model and effort: `--model`/`--effort` are passed only if `model`/`effort` are set in the `[claude]` config section (empty or absent means CLI default). Tiny Haiku/low-effort "reply ok" pings were answered but did not start the subscription 5-hour usage window, so the default now looks like ordinary usage. `deploy.sh` removes the old `model = "haiku"`/`effort = "low"` lines from an existing live Claude config, preserving other settings. Claude runs with an empty temporary working directory, no tools, and no saved session. Codex defaults to model `luna` and lowest reasoning effort (`low`), with a temporary working directory, read-only sandbox, and ephemeral session. No project instructions such as `CLAUDE.md` or `AGENTS.md` are present in the temporary directory. The ping uses the CLI's own existing login (a subscription login works; `CLAUDE_CODE_SIMPLE`/bare mode, which requires an API key, is never set). Successful output is discarded. On failure only a short single-line reason is logged: the exit code plus the first 150 characters of the CLI's stderr/stdout (for example `fail exit 1: Not logged in` or a usage-limit message), with anything token- or key-shaped redacted.
 
-Each attempt has a 60-second timeout. Failures are retried after five minutes, for six attempts total, then skipped until the next due ping. A single provider failure does not crash the scheduler. One short result line per attempt is written to stdout and `pinger.log`.
+Each attempt has a 60-second timeout. A failed ping (network down, CLI error, anything) is retried every minute with no fixed attempt limit; the only stop is the night cutoff below, when the pending ping is dropped. A single provider failure does not crash the scheduler. One short result line per attempt is written to stdout and `pinger.log`.
 
-**Boot and missed-ping catch-up.** The *active period* of a day runs from the first scheduled slot until the last slot plus the gap (07:00 until 22:06 for the example). Outside it (night) there are no pings. Every loop tick, and on startup or boot, the scheduler checks: if now is inside the active period and there has been no successful ping within the last `gap_minutes`, it pings immediately. If the machine boots at 09:30 with a 07:00 slot, the ping happens at 09:30. Afterwards the next ping is at `max(next scheduled slot, last successful ping + gap)`: with the example schedule and a 09:30 boot ping, the next ping is 14:32, then 19:34 if that is still inside the active period (it ends 22:06), and then nothing until the next day, which starts again at the start time. A ping is never sent while a window opened by the pinger is still active, because the next ping is never earlier than the last success plus the gap. A round that fails all six attempts is skipped until the next scheduled slot, and a restart in the middle of a round does not repeat it.
+**Night cutoff.** No ping (scheduled, catch-up or retry) may start between `night_cutoff` (default `02:00`, configurable) and the start time (07:00). At the cutoff any pending or retrying ping is dropped and the next day starts at the start time. Pings before the cutoff (22:06, or a chain ping at 01:30) are allowed.
+
+**Boot and missed-ping catch-up.** Every loop tick, and on startup or boot, the scheduler checks whether a ping is due: the next ping is `max(next scheduled slot, last successful ping + gap)`. If the machine boots at 09:30 with a 07:00 slot and nothing pinged since, the ping happens at 09:30, then 14:32, then 19:34, and the next day starts at the start time. A boot at 03:00 (inside the night) waits until 07:00. A ping is never sent while a window opened by the pinger is still active, because the next ping is never earlier than the last success plus the gap. A restart in the middle of a retry round does not repeat it.
 
 **Reading the real 5-hour window (Claude).** Other Claude use on the same subscription (overnight agents, the phone app) opens windows a fixed schedule cannot see: if an agent worked until 03:30, its window runs to about 08:30 and a ping at 07:00 would be wasted. So whenever a Claude ping is due (a slot, the 07:00 day start, or boot catch-up) the pinger first reads the current window's reset time:
 
 - **No window open:** ping immediately.
-- **Window open:** do not ping. Wait until 90 seconds after its reset (1–2 minutes), ping then, and continue the usual `last ping + gap` rhythm from that ping (07:00 with a window resetting at 08:38 gives a ping at about 08:39:30, then 13:41, then 18:43). The reading is reused while waiting (no polling every tick) and re-read just before pinging, so if somebody opened a new window right after the reset the ping waits again.
+- **Window open:** do not ping. Wait until exactly 1 minute after its reset, ping then, and continue the usual `last ping + gap` rhythm from that ping (07:00 with a window resetting at 08:38 gives a ping at 08:39, then 13:41, then 18:43). The reading is reused while waiting (no polling every tick) and re-read just before pinging, so if somebody opened a new window right after the reset the ping waits again.
 - **Source unavailable (`none`):** exactly the fixed behavior described above.
 
-The night rule is unchanged and now also covers deferred pings: nothing is pinged if the window it opens would still be open at the next day's first slot, or if it falls after the end of the active period. Retries, the fresh session, and no tools are unchanged. Codex is not affected (there is no equivalent reading).
+The night cutoff above also covers deferred pings: a ping delayed past the cutoff moves to the start time (where the window is read again). Retries (every minute), the fresh session, and no tools are unchanged. Codex is not affected (there is no equivalent reading).
 
 Reset sources, tried in order (`window_source = "auto"` in the config; `usage`, `local-sessions` or `off` force one or disable the feature):
 
@@ -44,7 +46,7 @@ The CLI arguments are verified against the installed `claude --help` and `codex 
 
 Choose a start time near when you usually wake up or begin work. Three pings cover a typical day. Four pings add one more late-day reset, if you need a window later at night; each additional ping also makes a provider request.
 
-The active period lasts from the start time until the last ping plus the gap (08:00 until 23:06 for three pings from 08:00), so choose the start time and ping count to cover your day; pings are never sent at night.
+Pings are never started between the night cutoff (`night_cutoff`, default 02:00) and the start time, so choose the start time and ping count to cover your day.
 
 For example, start at 08:00 with a 302-minute gap to get approximately 08:00, 13:02, and 18:04. Set `pings_per_day = 4` for another ping at 23:06. Keep the start time local to the intended daily routine.
 
@@ -72,7 +74,7 @@ Inspect output with `journalctl --user -u pinger.service`. XDG_DATA_HOME and XDG
 - `scripts/health.sh` requires `systemctl --user is-active pinger.service`, a `claude` executable in the directory list of the unit's `PATH`, and a successful `pinger schedule` with the deployed config.
 - `scripts/rollback.sh` rebuilds the previous venv and restores the previous unit; on a first install it stops, disables and removes the new unit and venv, tolerating "not loaded".
 
-A failing provider (missing binary, not logged in, no subscription, unreachable) only affects itself: each provider pings and retries on its own (every five minutes, six attempts), and unexpected errors in the scheduler loop are logged while it keeps running.
+A failing provider (missing binary, not logged in, no subscription, unreachable) only affects itself: each provider pings and retries on its own (every minute until it succeeds or the night cutoff), and unexpected errors in the scheduler loop are logged while it keeps running.
 
 ### Cron alternative
 

@@ -49,12 +49,11 @@ def capture(name):
 @pytest.mark.smoke
 def test_open_window_at_start_defers_ping_to_just_after_reset(tmp_path):
     cfg = config(tmp_path)
-    # an agent window runs until 08:38: the 07:00 ping would be wasted, so ping 1-2 minutes after the reset
+    # an agent window runs until 08:38: the 07:00 ping would be wasted, so ping exactly 1 minute after the reset
     target = pinger.next_ping(at(7, 0, 5), cfg, None, None, at(8, 38))
-    assert at(8, 39) <= target <= at(8, 40)
-    assert target > at(8, 38) + timedelta(seconds=59)
+    assert target == at(8, 39)
     # and the 5h02m rhythm continues from that ping
-    assert hms(pinger.next_ping(target, cfg, target)) == "01 13:41:30"
+    assert hms(pinger.next_ping(target, cfg, target)) == "01 13:41:00"
 
 
 @pytest.mark.smoke
@@ -69,24 +68,24 @@ def test_reset_before_future_slot_does_not_move_it(tmp_path):
     cfg = config(tmp_path)
     assert hms(pinger.next_ping(at(9, 0), cfg, at(7, 0), None, at(11, 0))) == "01 12:02:00"
     # a reset after the slot does
-    assert hms(pinger.next_ping(at(9, 0), cfg, at(7, 0), None, at(13, 0))) == "01 13:01:30"
+    assert hms(pinger.next_ping(at(9, 0), cfg, at(7, 0), None, at(13, 0))) == "01 13:01:00"
 
 
 def test_reset_during_wait_window_is_still_held(tmp_path):
     cfg = config(tmp_path)
     # between the reset (08:38) and reset+delay the ping is not yet due
     assert pinger.next_ping(at(8, 38, 30), cfg, None, None, at(8, 38)) > at(8, 38, 30)
-    assert pinger.next_ping(at(8, 39, 30), cfg, None, None, at(8, 38)) <= at(8, 39, 30)
+    assert pinger.next_ping(at(8, 39, 0), cfg, None, None, at(8, 38)) <= at(8, 39, 0)
 
 
-def test_night_rule_with_windows(tmp_path):
+def test_reset_one_minute_before_cutoff_and_after(tmp_path):
     cfg = config(tmp_path)
-    # reset after the active period ends (22:06): nothing tonight, resume at the next start
-    assert hms(pinger.next_ping(at(20, 0), cfg, at(15, 0), None, at(23, 0))) == "02 07:00:00"
-    # no ping whose window would still be open at the next day's 07:00 (4 pings: active period lasts until 03:08)
-    four = config(tmp_path, pings_per_day=4)
-    assert pinger.next_ping(at(2, 0, day=2), four, at(22, 6)) == at(7, 0, day=2)  # 03:08 + 5h would overlap 07:00
-    assert pinger.next_ping(at(1, 0, day=2), four, at(22, 6)) == at(7, 0, day=2)
+    # reset 08:38 -> ping 08:39 (1 minute after)
+    assert hms(pinger.next_ping(at(7, 0), cfg, None, None, at(8, 38))) == "01 08:39:00"
+    # a reset at 23:00 still allows the 23:01 ping (before the 02:00 cutoff)
+    assert hms(pinger.next_ping(at(20, 0), cfg, at(15, 0), None, at(23, 0))) == "01 23:01:00"
+    # a reset at 01:59:30 would give 02:00:30: past the cutoff, wait for 07:00 (and re-read the window then)
+    assert pinger.next_ping(at(1, 0, day=2), cfg, at(15, 0), None, at(1, 59, 30, day=2)) == at(7, 0, day=2)
 
 
 def test_schedule_lines_show_delayed_ping(tmp_path):
@@ -307,21 +306,21 @@ def test_scheduler_waits_for_open_window_then_pings(tmp_path, monkeypatch):
     logger, records = capture("sched-open")
     calls = []
     reading = pinger.WindowReading("usage", at(8, 38))
-    ticks = [at(7, 0), at(7, 0, 20), at(8, 0), at(8, 38, 10), at(8, 39, 10), at(8, 39, 40), at(8, 40), at(9, 0)]
+    ticks = [at(7, 0), at(7, 0, 20), at(8, 0), at(8, 38, 10), at(8, 38, 50), at(8, 39, 5), at(8, 40), at(9, 0)]
     # after the ping the reader reports the new window (ping + 5h)
     def reader(config, now, events):
         calls.append(now)
         return pinger.WindowReading("usage", at(13, 39)) if events else reading
 
     pings = run_scheduler(cfg, ticks, monkeypatch, reader, logger)
-    assert pings == [at(8, 39, 40)]  # first tick after 08:38 + 90 s; never at 07:00
+    assert pings == [at(8, 39, 5)]  # first tick after 08:38 + 1 min; never at 07:00
     messages = [m for _, m in records]
     assert any("source=usage" in m and "window resets at 08:38" in m for m in messages)
     assert any("claude window resets at 13:39 (source usage)" in m for m in messages)
     assert not [lvl for lvl, _ in records if lvl == "WARNING"]
     assert len([c for c in calls if c < at(8, 39)]) == 1  # the open window's reading is reused, not polled every tick
     saved = json.loads(cfg.state_file.read_text())
-    assert saved["providers"]["claude"]["last_success"].startswith("2026-01-01T08:39:40")
+    assert saved["providers"]["claude"]["last_success"].startswith("2026-01-01T08:39:05")
 
 
 @pytest.mark.smoke
@@ -393,7 +392,7 @@ def test_window_after_wait_is_reread_and_can_move(tmp_path, monkeypatch):
     cfg = config(tmp_path)
     readings = iter([pinger.WindowReading("usage", at(8, 38)), pinger.WindowReading("usage", at(13, 40))])
     reader = lambda config, now, events: next(readings)
-    pings = run_scheduler(cfg, [at(7, 0), at(8, 39, 40), at(8, 41), at(12, 0)], monkeypatch, reader)
+    pings = run_scheduler(cfg, [at(7, 0), at(8, 39, 5), at(8, 41), at(12, 0)], monkeypatch, reader)
     assert pings == []
 
 

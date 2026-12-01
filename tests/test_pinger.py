@@ -10,6 +10,8 @@ import pytest
 
 import pinger
 
+UTC = pinger.ZoneInfo("UTC")
+
 
 def config(tmp_path, **overrides):
     values = {"start_time": time(7), "gap_minutes": 302, "pings_per_day": 3,
@@ -74,9 +76,12 @@ def test_retries_timeout_and_logs_no_stderr(tmp_path, monkeypatch):
     logger = logging.getLogger("retry-test")
     logger.handlers.clear()
     logger.addHandler(logging.NullHandler())
-    pinger.perform((provider,), logger, sleeps.append)
-    assert len(attempts) == 6
-    assert sleeps == [300] * 5
+    clock = iter(range(100))
+    start = datetime(2026, 1, 1, 12, tzinfo=UTC)
+    pinger.perform((provider,), logger, sleeps.append, lambda: start + timedelta(minutes=next(clock)),
+                   lambda moment: moment < start + timedelta(minutes=12))
+    assert len(attempts) > 6  # retried every minute with no fixed limit; stopped only by the cutoff callback
+    assert set(sleeps) == {60}
 
 
 def test_config_load(tmp_path):
@@ -100,9 +105,12 @@ def test_codex_failure_does_not_affect_claude(tmp_path):
     providers = (pinger.Provider("codex", True, str(tmp_path / "missing-codex"), "luna"),
                  pinger.Provider("claude", True, str(claude), "haiku"))
     sleeps = []
-    pinger.perform(providers, _quiet_logger("independent"), sleeps.append)
+    ticks = iter(range(100))
+    start = datetime(2026, 1, 1, 12, tzinfo=UTC)
+    pinger.perform(providers, _quiet_logger("independent"), sleeps.append, lambda: start + timedelta(minutes=next(ticks)),
+                   lambda moment: moment < start + timedelta(minutes=20))
     assert marker.read_text() == "x"  # claude pinged once, unaffected by codex retries
-    assert sleeps == [300] * 5  # only codex retried
+    assert sleeps and set(sleeps) == {60}  # only codex retried, every minute
 
 
 def test_unexpected_exception_in_loop_does_not_kill_run(tmp_path, monkeypatch):
@@ -180,8 +188,6 @@ def test_sanitize_reason_redacts_key_shapes():
 
 # ---- boot / missed-ping catch-up ----
 
-UTC = pinger.ZoneInfo("UTC")
-
 
 def at(hour, minute=0, day=1):
     return datetime(2026, 1, day, hour, minute, tzinfo=UTC)
@@ -206,16 +212,18 @@ def test_reaim_after_boot_ping(tmp_path):
     second = at(14, 32)
     assert hm(pinger.next_ping(second, cfg, second)) == "01 19:34"
     third = at(19, 34)
-    # 19:34 + gap is past the end of the active period (22:06): stop for the night, resume at the start time
+    # 19:34 + gap is 00:36 but the next slot is tomorrow 07:00
     assert hm(pinger.next_ping(third, cfg, third)) == "02 07:00"
 
 
 @pytest.mark.smoke
 def test_no_ping_at_night_or_within_gap(tmp_path):
     cfg = config(tmp_path)
-    for night in (at(3), at(6, 59), at(22, 6), at(23, 30)):
+    for night in (at(2), at(3), at(6, 59)):
         target = pinger.next_ping(night, cfg, None)
-        assert target > night, night
+        assert target == at(7), night
+    for evening in (at(22, 6), at(23, 30), at(1, 59, day=2)):  # before the 02:00 cutoff pings are allowed
+        assert pinger.next_ping(evening, cfg, None) <= evening
     assert hm(pinger.next_ping(at(23, 30), cfg, at(19, 34))) == "02 07:00"
     just_pinged = at(9, 30)
     for later in (at(9, 31), at(12, 2), at(14, 31)):
@@ -230,10 +238,28 @@ def test_regular_day_follows_slots(tmp_path):
     assert pinger.next_ping(at(7, 1), cfg, at(7, 0)) > at(7, 1)
 
 
-def test_overnight_active_period_crosses_midnight(tmp_path):
-    cfg = config(tmp_path, start_time=time(23), gap_minutes=120, pings_per_day=3)  # active 23:00 -> 05:00
-    assert pinger.next_ping(at(1, 30, day=2), cfg, None) <= at(1, 30, day=2)
-    assert pinger.next_ping(at(12, day=2), cfg, None) > at(12, day=2)
+def test_night_cutoff_blocks_chain_pings(tmp_path):
+    five = config(tmp_path, pings_per_day=5)  # slots 07:00 12:02 17:04 22:06 03:08
+    # chain ping 5h02m after a 20:28 success is 01:30: allowed, before 02:00
+    assert hm(pinger.next_ping(at(21, 0), five, at(20, 28))) == "02 01:30"
+    # a 21:08 success chains to 02:10: past the cutoff, wait for 07:00
+    assert hm(pinger.next_ping(at(1, 0, day=2), five, at(21, 8), at(21, 8))) == "02 07:00"
+    # catch-up boot at 03:00 waits until 07:00
+    assert hm(pinger.next_ping(at(3), config(tmp_path), None)) == "01 07:00"
+    assert hm(pinger.next_ping(at(3), config(tmp_path), at(12, 2, day=1) - timedelta(days=1))) == "01 07:00"
+    assert pinger.next_ping(at(2), config(tmp_path), None) == at(7)
+    assert pinger.next_ping(at(7), config(tmp_path), None) <= at(7)
+
+
+def test_night_cutoff_is_configurable(tmp_path):
+    cfg = config(tmp_path, night_cutoff=time(23))
+    assert not pinger.in_night(at(22, 59), cfg) and pinger.in_night(at(23), cfg) and pinger.in_night(at(6, 59), cfg)
+    assert not pinger.in_night(at(7), cfg)
+    path = tmp_path / "config.toml"
+    path.write_text('timezone="UTC"\n')
+    assert pinger.load_config(path).night_cutoff == time(2)
+    path.write_text('timezone="UTC"\nnight_cutoff="23:30"\n')
+    assert pinger.load_config(path).night_cutoff == time(23, 30)
 
 
 def test_failed_round_skips_to_next_slot(tmp_path):
@@ -250,14 +276,15 @@ def test_schedule_lines_account_for_last_ping(tmp_path):
     cfg = config(tmp_path, providers=(pinger.Provider("claude", True, "claude", "haiku"),))
     assert pinger.schedule_lines(cfg, at(10), state) == ["09:30 (done)", "14:32", "19:34"]
     assert pinger.schedule_lines(cfg, at(10), {}) == ["10:00 (due now)", "15:02", "20:04"]
-    assert pinger.schedule_lines(cfg, at(23), state) == ["09:30 (done)"]
+    # a missed ping is still caught up in the evening (the cutoff is 02:00), then nothing until the next start
+    assert pinger.schedule_lines(cfg, at(23), state) == ["09:30 (done)", "23:00 (due now)"]
 
 
 def _run_scheduler(cfg, clock_values, monkeypatch, pings, ok=True):
     """Run the loop through the given times; pings collects (name) per real ping."""
     def fake_run_one(provider, log):
         pings.append(provider.name)
-        return ok
+        return ok(current[0]) if callable(ok) else ok
     monkeypatch.setattr(pinger, "run_one", fake_run_one)
     times = iter(clock_values)
     current = [None]
@@ -267,7 +294,8 @@ def _run_scheduler(cfg, clock_values, monkeypatch, pings, ok=True):
         pass
     def sleep(seconds):
         if seconds != pinger.TICK_SECONDS:
-            return  # retry waits inside a round
+            current[0] += timedelta(seconds=seconds)  # retry wait inside a round
+            return
         try:
             current[0] = next(times)
         except StopIteration:
@@ -295,8 +323,8 @@ def test_scheduler_pings_on_boot_then_reaims(tmp_path, monkeypatch):
 def test_scheduler_quiet_at_night_and_within_gap(tmp_path, monkeypatch):
     cfg = _claude_cfg(tmp_path)
     pings = []
-    _run_scheduler(cfg, [at(2), at(5), at(22, 30), at(23, 59)], monkeypatch, pings)
-    assert pings == []
+    _run_scheduler(cfg, [at(2), at(3), at(5), at(6, 59)], monkeypatch, pings)
+    assert pings == []  # the night: 02:00 until 07:00
     pinger.write_state(cfg.state_file, {"providers": {"claude": {"last_success": at(9, 30).isoformat()}}})
     _run_scheduler(cfg, [at(9, 40), at(12, 3), at(14, 31)], monkeypatch, pings)
     assert pings == []
@@ -311,18 +339,39 @@ def test_no_duplicate_pings_across_restart(tmp_path, monkeypatch):
     assert pings == ["claude"]
 
 
-def test_failed_round_is_not_repeated_after_restart(tmp_path, monkeypatch):
+def test_failures_retry_every_minute_until_cutoff(tmp_path, monkeypatch):
     cfg = _claude_cfg(tmp_path)
+    times = []
+    monkeypatch.setattr(pinger, "run_one", lambda provider, log: False)
+    now = [at(22, 6)]
+    def sleep(seconds):
+        assert seconds == pinger.RETRY_SECONDS == 60
+        now[0] += timedelta(seconds=seconds)
+    def clock():
+        return now[0]
+    def allowed(moment):
+        return not pinger.in_night(moment, cfg)
+    def run(provider, log):
+        times.append(now[0])
+        return False
+    monkeypatch.setattr(pinger, "run_one", run)
+    assert pinger.perform(cfg.providers, _quiet_logger("cutoff"), sleep, clock, allowed) == {}
+    # 22:06, 22:07, ... 01:59 and then dropped at 02:00: no fixed attempt limit
+    assert times[0] == at(22, 6) and times[-1] == at(1, 59, day=2)
+    assert len(times) == 234
+    assert all(b - a == timedelta(minutes=1) for a, b in zip(times, times[1:]))
+
+
+def test_failed_round_is_dropped_at_cutoff_and_resumes_at_start(tmp_path, monkeypatch):
+    cfg = config(tmp_path, pings_per_day=5, providers=(pinger.Provider("claude", True, "claude", "haiku"),))
     pings = []
-    _run_scheduler(cfg, [at(9, 30), at(9, 31)], monkeypatch, pings, ok=False)
-    assert pings == ["claude"] * pinger.MAX_ATTEMPTS
+    pinger.write_state(cfg.state_file, {"providers": {"claude": {"last_success": at(17, 4).isoformat()}}})
+    down = lambda moment: moment >= at(7, day=2)  # the network is down until 07:00
+    _run_scheduler(cfg, [at(22, 6), at(3), at(6), at(7, day=2), at(7, 1, day=2)], monkeypatch, pings, ok=down)
+    # retried every minute 22:06..01:59 (234 attempts), dropped at 02:00, nothing at 03:00/06:00, then 07:00
+    assert len(pings) == 234 + 1
     state = json.loads(cfg.state_file.read_text())
-    assert "last_success" not in state["providers"]["claude"]
-    pings.clear()
-    _run_scheduler(cfg, [at(9, 40), at(11, 0)], monkeypatch, pings, ok=False)  # skipped until the next slot
-    assert pings == []
-    _run_scheduler(cfg, [at(12, 3), at(12, 4)], monkeypatch, pings)
-    assert pings == ["claude"]
+    assert state["providers"]["claude"]["last_success"].startswith("2026-01-02T07:00")
 
 
 def test_interrupted_round_marker_prevents_duplicate(tmp_path, monkeypatch):
