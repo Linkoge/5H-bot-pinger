@@ -5,6 +5,9 @@ pings_per_day = 3
 timezone = "local" # or an IANA name such as "Europe/Tbilisi"
 log_file = "pinger.log"
 state_file = ".pinger-state.json"
+# How to read the real 5-hour Claude window so pings never land inside a window opened by other use:
+# "auto" (usage endpoint, then local session timestamps), "usage", "local-sessions", or "off" (fixed schedule only).
+window_source = "auto"
 
 [claude]
 enabled = true
