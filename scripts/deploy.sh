@@ -18,6 +18,18 @@ if [ ! -e "$config_file" ]; then
   echo "Created $config_file with codex disabled"
 fi
 
+# Migrate older live configs that forced Haiku/low effort for Claude: tiny Haiku pings
+# may not open the 5-hour window. Only those exact old defaults are removed.
+if [ -e "$config_file" ] && grep -q '^model[ \t]*=[ \t]*"haiku"' "$config_file"; then
+  awk '
+    /^\[/ { section = $0 }
+    section == "[claude]" && /^model[ \t]*=[ \t]*"haiku"/ { next }
+    section == "[claude]" && /^effort[ \t]*=[ \t]*"low"/ { next }
+    { print }
+  ' "$config_file" > "$config_file.tmp" && mv "$config_file.tmp" "$config_file"
+  echo "Updated $config_file: Claude now uses the CLI default model"
+fi
+
 write_unit
 systemctl --user daemon-reload
 systemctl --user enable pinger.service

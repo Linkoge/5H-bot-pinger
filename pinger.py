@@ -17,7 +17,7 @@ from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-PROMPT = "Reply with only: ok"
+PROMPT = "In one sentence, what is the capital of France?"
 TIMEOUT_SECONDS = 60
 RETRY_SECONDS = 300
 MAX_ATTEMPTS = 6
@@ -31,7 +31,7 @@ class Provider:
     enabled: bool
     binary: str
     model: str
-    effort: str = "low"
+    effort: str = ""
 
 
 @dataclass(frozen=True)
@@ -60,7 +60,7 @@ def load_config(path: Path) -> Config:
         except ZoneInfoNotFoundError as exc:
             raise ValueError(f"unknown timezone: {zone}") from exc
     providers = []
-    for name, defaults in (("claude", ("claude", "haiku", "low")), ("codex", ("codex", "luna", "low"))):
+    for name, defaults in (("claude", ("claude", "", "")), ("codex", ("codex", "luna", "low"))):
         section = raw.get(name, {})
         providers.append(Provider(name, bool(section.get("enabled", True)), str(section.get("binary", defaults[0])),
                                   str(section.get("model", defaults[1])), str(section.get("effort", defaults[2]))))
@@ -90,8 +90,9 @@ def schedule_for(day: date, config: Config) -> list[datetime]:
 
 def command_for(provider: Provider, workdir: Path) -> list[str]:
     if provider.name == "claude":
-        return [provider.binary, "--print", "--model", provider.model, "--effort", provider.effort,
-                "--tools", "", "--no-session-persistence", PROMPT]
+        # Model/effort are only passed when explicitly configured; otherwise the CLI defaults apply.
+        extra = (["--model", provider.model] if provider.model else []) + (["--effort", provider.effort] if provider.effort else [])
+        return [provider.binary, "--print", *extra, "--tools", "", "--no-session-persistence", PROMPT]
     if provider.name == "codex":
         return [provider.binary, "exec", "--ephemeral", "--ignore-user-config", "--model", provider.model,
                 "-c", f'model_reasoning_effort="{provider.effort}"', "--sandbox", "read-only", "--cd", str(workdir), PROMPT]
@@ -121,7 +122,7 @@ def _now() -> datetime:
 
 def run_one(provider: Provider, log: logging.Logger) -> bool:
     stamp = _now().isoformat(timespec="seconds")
-    head = f"{stamp} {provider.name} model={provider.model}"
+    head = f"{stamp} {provider.name} model={provider.model or 'default'}"
     if not shutil.which(provider.binary):
         log.info("%s fail CLI not found", head)
         return False

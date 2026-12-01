@@ -9,8 +9,9 @@ state_file = ".pinger-state.json"
 [claude]
 enabled = true
 binary = "claude"
-model = "haiku"
-effort = "low" # Claude Code accepts low, medium, high, xhigh, and max (model-dependent)
+# model and effort are optional: leave them unset (or empty) to use the CLI defaults.
+# model = "sonnet"
+# effort = "medium" # Claude Code accepts low, medium, high, xhigh, and max (model-dependent)
 
 [codex]
 enabled = true

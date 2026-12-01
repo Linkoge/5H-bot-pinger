@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 import logging
 import os
 import subprocess
@@ -37,14 +38,17 @@ def test_commands_use_isolation_and_correct_modes(tmp_path):
     claude = pinger.command_for(pinger.Provider("claude", True, "claude", "haiku"), tmp_path)
     assert "--print" in claude and "--no-session-persistence" in claude and "--tools" in claude
     assert claude[claude.index("--model") + 1] == "haiku"
-    assert claude[claude.index("--effort") + 1] == "low"
-    assert claude[-1] == "Reply with only: ok"
+    assert "--effort" not in claude
+    assert claude[-1] == pinger.PROMPT and claude[-1].endswith("?")
+    default = pinger.command_for(pinger.Provider("claude", True, "claude", ""), tmp_path)
+    assert "--model" not in default and "--effort" not in default
+    assert pinger.command_for(pinger.Provider("claude", True, "claude", "", "high"), tmp_path)[2:4] == ["--effort", "high"]
     codex = pinger.command_for(pinger.Provider("codex", True, "codex", "luna"), tmp_path)
     assert "--ephemeral" in codex and "--sandbox" in codex and "read-only" in codex
     assert "--cd" in codex and str(tmp_path) in codex
     assert codex[codex.index("--model") + 1] == "luna"
     assert codex[codex.index("-c") + 1] == 'model_reasoning_effort="low"'
-    assert codex[-1] == "Reply with only: ok"
+    assert codex[-1] == pinger.PROMPT
 
 
 def test_fake_cli_success_and_failure(tmp_path, monkeypatch):
@@ -343,3 +347,22 @@ def test_ping_now_records_success(tmp_path, monkeypatch):
     monkeypatch.setattr(pinger, "run_one", lambda provider, log: True)
     assert pinger.main(["ping-now", "--config", str(cfg_file)]) == 0
     assert "last_success" in json.loads((tmp_path / "state.json").read_text())["providers"]["claude"]
+
+
+def test_default_config_uses_cli_default_model(tmp_path):
+    cfg = pinger.load_config(Path(__file__).resolve().parent.parent / "config.example.toml")
+    claude = cfg.providers[0]
+    assert claude.model == "" and claude.effort == ""
+    assert "--model" not in pinger.command_for(claude, tmp_path)
+
+
+def test_deploy_migrates_haiku_config(tmp_path):
+    root = Path(__file__).resolve().parent.parent
+    text = (root / "scripts" / "deploy.sh").read_text()
+    block = text[text.index("if [ -e \"$config_file\" ] && grep"):text.index("write_unit\nsystemctl")]
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('start_time = "08:00"\n[claude]\nenabled = true\nmodel = "haiku"\neffort = "low"\n[codex]\nmodel = "luna"\neffort = "low"\n')
+    subprocess.run(["sh", "-eu", "-c", block], env={"config_file": str(cfg), "PATH": os.environ["PATH"]}, check=True, timeout=60)
+    out = cfg.read_text()
+    assert 'model = "haiku"' not in out and 'start_time = "08:00"' in out
+    assert 'model = "luna"' in out and out.count('effort = "low"') == 1
