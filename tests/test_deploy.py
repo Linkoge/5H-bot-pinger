@@ -5,6 +5,8 @@ import subprocess
 import tomllib
 from pathlib import Path
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -84,18 +86,42 @@ def test_deploy_installs_venv_unit_and_bootstraps_config(tmp_path):
     assert commands.index("--user daemon-reload") < commands.index("--user enable pinger.service") < commands.index("--user restart pinger.service")
     assert "loginctl enable-linger" in commands and "WARNING" in result.stderr
     config = tomllib.loads((home / ".config/5h-bot-pinger/config.toml").read_text())
-    assert config["codex"]["enabled"] is False and config["claude"]["enabled"] is True
+    assert config["codex"]["enabled"] is True and config["claude"]["enabled"] is True
+    assert config["codex"]["model"] == "gpt-6-luna"
     assert config["log_file"].startswith(str(home))
 
 
-def test_deploy_never_overwrites_existing_config(tmp_path):
+def existing_config(tmp_path, text):
     repo = make_checkout(tmp_path)
     env, _ = fake_commands(tmp_path / "commands")
     config = Path(env["HOME"]) / ".config/5h-bot-pinger/config.toml"
     config.parent.mkdir(parents=True)
-    config.write_text("[codex]\nenabled = true\n")
+    config.write_text(text)
+    return repo, env, config
+
+
+def test_deploy_enables_codex_once_and_keeps_other_settings(tmp_path):
+    before = ('pings_per_day = 4\n[claude]\nenabled = false\nmodel = "sonnet"\n\n'
+              '[codex]\nenabled = false\nbinary = "codex"\nmodel = "luna"\neffort = "low" # note\n')
+    repo, env, config = existing_config(tmp_path, before)
     run_script(repo, "deploy.sh", env)
-    assert config.read_text() == "[codex]\nenabled = true\n"
+    assert config.read_text() == before.replace('[codex]\nenabled = false', '[codex]\nenabled = true').replace(
+        'model = "luna"', 'model = "gpt-6-luna"')
+    # one-time: an owner who disables Codex afterwards is not overridden
+    edited = config.read_text().replace("enabled = true", "enabled = false")
+    config.write_text(edited)
+    run_script(repo, "deploy.sh", env)
+    assert config.read_text() == edited
+
+
+@pytest.mark.parametrize("text", ['[claude]\nenabled = true\n', '[codex]\n[claude]\nenabled = true\n',
+                                  '[claude]\nenabled = true\n[codex]\nbinary = "codex"\n'])
+def test_deploy_adds_missing_codex_settings(tmp_path, text):
+    repo, env, config = existing_config(tmp_path, text)
+    run_script(repo, "deploy.sh", env)
+    parsed = tomllib.loads(config.read_text())
+    assert parsed["codex"]["enabled"] is True and parsed["codex"]["model"] == "gpt-6-luna"
+    assert parsed["claude"] == {"enabled": True}
 
 
 def test_backup_and_rollback_restore_previous_install(tmp_path):

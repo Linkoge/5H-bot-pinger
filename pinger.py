@@ -14,7 +14,7 @@ import time
 import tomllib
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -29,6 +29,10 @@ RESET_DELAY = timedelta(minutes=1)  # ping this long after a window's reset
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 USAGE_TIMEOUT_SECONDS = 20
 SESSION_LOOKBACK = timedelta(hours=36)
+CODEX_MODEL = "gpt-6-luna"  # smallest current model on the ChatGPT subscription login
+CODEX_QUERY_TIMEOUT_SECONDS = 20
+# Anything that could make Codex bill an API account or another endpoint instead of the ChatGPT login.
+CODEX_API_VARS = ("CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "AZURE_OPENAI_API_KEY")
 WINDOW_SOURCES = ("auto", "usage", "local-sessions", "off")
 VERIFY_EARLY_TOLERANCE = timedelta(minutes=60)  # a reset may be rounded down by up to an hour
 VERIFY_LATE_TOLERANCE = timedelta(minutes=5)
@@ -71,7 +75,7 @@ def load_config(path: Path) -> Config:
         except ZoneInfoNotFoundError as exc:
             raise ValueError(f"unknown timezone: {zone}") from exc
     providers = []
-    for name, defaults in (("claude", ("claude", "", "")), ("codex", ("codex", "luna", "low"))):
+    for name, defaults in (("claude", ("claude", "", "")), ("codex", ("codex", CODEX_MODEL, "low"))):
         section = raw.get(name, {})
         providers.append(Provider(name, bool(section.get("enabled", True)), str(section.get("binary", defaults[0])),
                                   str(section.get("model", defaults[1])), str(section.get("effort", defaults[2]))))
@@ -127,7 +131,7 @@ def command_for(provider: Provider, workdir: Path) -> list[str]:
         extra = (["--model", provider.model] if provider.model else []) + (["--effort", provider.effort] if provider.effort else [])
         return [provider.binary, "--print", *extra, "--tools", "", "--no-session-persistence", PROMPT]
     if provider.name == "codex":
-        return [provider.binary, "exec", "--ephemeral", "--ignore-user-config", "--model", provider.model,
+        return [provider.binary, "exec", "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--model", provider.model,
                 "-c", f'model_reasoning_effort="{provider.effort}"', "--sandbox", "read-only", "--cd", str(workdir), PROMPT]
     raise ValueError(f"unsupported provider: {provider.name}")
 
@@ -153,6 +157,21 @@ def _now() -> datetime:
     return datetime.now().astimezone()
 
 
+def codex_env() -> dict[str, str]:
+    """Child environment for Codex: only the CLI's own ChatGPT login, never an API key."""
+    return {k: v for k, v in os.environ.items() if not k.upper().startswith("OPENAI_") and k.upper() not in CODEX_API_VARS}
+
+
+def codex_login_problem(provider: Provider, env: dict, workdir: str) -> str:
+    """Empty when Codex is logged in through ChatGPT; otherwise a short reason (an API-key login is refused)."""
+    result = subprocess.run([provider.binary, "login", "status"], cwd=workdir, env=env, stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, errors="replace", timeout=CODEX_QUERY_TIMEOUT_SECONDS)
+    output = f"{result.stdout or ''} {result.stderr or ''}"
+    if result.returncode == 0 and "logged in using chatgpt" in output.lower():
+        return ""
+    return f"not logged in with ChatGPT (run `codex login`): {sanitize_reason(output)}"
+
+
 def run_one(provider: Provider, log: logging.Logger) -> bool:
     stamp = _now().isoformat(timespec="seconds")
     head = f"{stamp} {provider.name} model={provider.model or 'default'}"
@@ -161,9 +180,16 @@ def run_one(provider: Provider, log: logging.Logger) -> bool:
         return False
     try:
         with tempfile.TemporaryDirectory(prefix="pinger-") as tempdir:
-            env = os.environ.copy()
-            # Claude's bare mode demands API-key auth; the ping must use the CLI's normal login.
-            env.pop("CLAUDE_CODE_SIMPLE", None)
+            if provider.name == "codex":
+                env = codex_env()
+                problem = codex_login_problem(provider, env, tempdir)
+                if problem:
+                    log.info("%s fail %s", head, problem)
+                    return False
+            else:
+                env = os.environ.copy()
+                # Claude's bare mode demands API-key auth; the ping must use the CLI's normal login.
+                env.pop("CLAUDE_CODE_SIMPLE", None)
             result = subprocess.run(command_for(provider, Path(tempdir)), cwd=tempdir, env=env,
                                     stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
                                     timeout=TIMEOUT_SECONDS)
@@ -395,20 +421,112 @@ def read_window(config: Config, now: datetime, extra_events=(), credentials: Pat
     return WindowReading("none", None, note)
 
 
-class WindowTracker:
-    """Reads and logs the Claude window; a reading with a future reset is reused until the reset has passed."""
+def codex_dir() -> Path:
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
 
-    def __init__(self, config: Config, logger: logging.Logger, reader=None):
-        self.config, self.logger, self.reader, self.cached = config, logger, reader, None
+
+def query_codex_limits(binary: str = "codex") -> dict:
+    """`account/rateLimits/read` from `codex app-server` (uses the CLI's login; consumes no usage)."""
+    messages = ({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "5h-pinger", "version": "1"}}},
+                {"method": "initialized"}, {"id": 2, "method": "account/rateLimits/read"})
+    try:
+        process = subprocess.Popen([binary, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, env=codex_env(), text=True, errors="replace",
+                                   cwd=tempfile.gettempdir())
+    except OSError:
+        raise WindowUnavailable("could not start codex app-server") from None
+    watchdog = threading.Timer(CODEX_QUERY_TIMEOUT_SECONDS, process.kill)
+    watchdog.start()
+    try:
+        process.stdin.write("".join(json.dumps(m) + "\n" for m in messages))
+        process.stdin.flush()
+        for line in process.stdout:
+            try:
+                reply = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(reply, dict) and reply.get("id") == 2:
+                if isinstance(reply.get("result"), dict):
+                    return reply["result"]
+                raise WindowUnavailable("codex rate limit request refused")
+        raise WindowUnavailable("no rate limit reply from codex app-server")
+    except OSError:
+        raise WindowUnavailable("codex app-server connection failed") from None
+    finally:
+        watchdog.cancel()
+        process.kill()
+        process.communicate()
+
+
+def codex_reset(limits: dict, now: datetime, own_recent: bool = False) -> datetime | None:
+    """Reset of the 5-hour (300 minute) window in a rate limit reply, or None when no window is open."""
+    snapshot = limits.get("rateLimits")
+    if not isinstance(snapshot, dict) or "primary" not in snapshot:
+        raise WindowUnavailable("unexpected rate limit format")
+    windows = [w for w in (snapshot.get("primary"), snapshot.get("secondary")) if isinstance(w, dict)]
+    if snapshot["primary"] is None:
+        return None
+    window = next((w for w in windows if w.get("windowDurationMins") == WINDOW.total_seconds() / 60), None)
+    if window is None:
+        raise WindowUnavailable("no 5-hour window in rate limits")
+    raw = window.get("resetsAt")
+    if raw is None:
+        return None
+    try:
+        reset = datetime.fromtimestamp(raw, tz=now.tzinfo)
+    except (TypeError, ValueError, OverflowError, OSError):
+        raise WindowUnavailable("unexpected resetsAt format") from None
+    # An unused window that would end a full 5 hours from now has not started (it slides with every read),
+    # unless our own ping has just opened it.
+    if window.get("usedPercent") == 0 and reset >= now + WINDOW - timedelta(minutes=1) and not own_recent:
+        return None
+    return reset if reset > now else None
+
+
+def read_codex_window(config: Config, now: datetime, extra_events=(), binary: str = "codex",
+                      sessions: Path | None = None, query=query_codex_limits) -> WindowReading:
+    """Like read_window for the ChatGPT subscription: the CLI's rate limits, then local session timestamps."""
+    mode, note = config.window_source, ""
+    if mode in ("auto", "usage"):
+        try:
+            own_recent = any(now - timedelta(minutes=5) <= t <= now + timedelta(minutes=1) for t in extra_events)
+            return WindowReading("usage", codex_reset(query(binary), now, own_recent))
+        except WindowUnavailable as exc:
+            note = f"usage unavailable: {exc}"
+        except Exception as exc:
+            note = f"usage unavailable: {type(exc).__name__}"
+    if mode in ("auto", "local-sessions"):
+        try:
+            root = sessions or codex_dir() / "sessions"
+            if not root.is_dir():
+                raise WindowUnavailable("no local sessions")
+            events = session_events(root, now) + [t for t in extra_events if t <= now]
+            return WindowReading("local-sessions", window_from_events(events, now), note)
+        except Exception as exc:
+            note = f"{note}; local sessions unavailable: {type(exc).__name__}".lstrip("; ")
+    return WindowReading("none", None, note)
+
+
+class WindowTracker:
+    """Reads and logs one provider's window; a reading with a future reset is reused until the reset has passed."""
+
+    def __init__(self, config: Config, logger: logging.Logger, reader=None, name: str = "claude"):
+        self.config, self.logger, self.reader, self.cached, self.name = config, logger, reader, None, name
 
     def applies(self, name: str) -> bool:
-        return name == "claude" and self.config.window_source != "off"
+        return name == self.name and self.config.window_source != "off"
+
+    def _default_reader(self):
+        if self.name != "codex":
+            return read_window
+        binary = next((p.binary for p in self.config.providers if p.name == "codex"), "codex")
+        return lambda config, now, events: read_codex_window(config, now, events, binary)
 
     def read(self, now: datetime, state: dict, fresh: bool = False) -> WindowReading:
         if not fresh and self.cached is not None and self.cached.reset is not None and now < self.cached.reset + RESET_DELAY:
             return self.cached
-        success, _ = provider_times(state, "claude")
-        reader = self.reader or read_window
+        success, _ = provider_times(state, self.name)
+        reader = self.reader or self._default_reader()
         try:
             reading = reader(self.config, now, [success] if success else [])
         except Exception as exc:
@@ -420,7 +538,7 @@ class WindowTracker:
             what = "window unknown, using the fixed schedule"
         else:
             what = "no open window"
-        self.logger.info("%s claude reset source=%s: %s%s", now.isoformat(timespec="seconds"), reading.source, what,
+        self.logger.info("%s %s reset source=%s: %s%s", now.isoformat(timespec="seconds"), self.name, reading.source, what,
                          f" ({reading.note})" if reading.note else "")
         self.cached = reading if reading.reset is not None and reading.reset > now else None
         return reading
@@ -431,16 +549,16 @@ class WindowTracker:
         reading = self.read(now, state, fresh=True)
         zone = timezone_for(self.config)
         if reading.source == "none":
-            self.logger.info("%s claude could not confirm the new window (reset source none)", now.isoformat(timespec="seconds"))
+            self.logger.info("%s %s could not confirm the new window (reset source none)", now.isoformat(timespec="seconds"), self.name)
         elif reading.reset is None or reading.reset <= now:
-            self.logger.warning("%s claude warning: no open window after the ping (source %s)", now.isoformat(timespec="seconds"), reading.source)
+            self.logger.warning("%s %s warning: no open window after the ping (source %s)", now.isoformat(timespec="seconds"), self.name, reading.source)
         else:
-            self.logger.info("%s claude window resets at %s (source %s)", now.isoformat(timespec="seconds"),
+            self.logger.info("%s %s window resets at %s (source %s)", now.isoformat(timespec="seconds"), self.name,
                              f"{reading.reset.astimezone(zone):%H:%M}", reading.source)
             expected = ping_time + WINDOW
             if not expected - VERIFY_EARLY_TOLERANCE <= reading.reset <= expected + VERIFY_LATE_TOLERANCE:
-                self.logger.warning("%s claude warning: window reset %s is not about ping+5h (%s); the ping may not have opened a window",
-                                    now.isoformat(timespec="seconds"), f"{reading.reset.astimezone(zone):%H:%M}",
+                self.logger.warning("%s %s warning: window reset %s is not about ping+5h (%s); the ping may not have opened a window",
+                                    now.isoformat(timespec="seconds"), self.name, f"{reading.reset.astimezone(zone):%H:%M}",
                                     f"{expected.astimezone(zone):%H:%M}")
 
 
@@ -487,8 +605,9 @@ def projected_pings(now: datetime, config: Config, last_success: datetime | None
     return planned
 
 
-def schedule_lines(config: Config, now: datetime, state: dict, window_reset: datetime | None = None) -> list[str]:
-    """Today's plan; `window_reset` (the Claude window currently open) delays Claude's next ping."""
+def schedule_lines(config: Config, now: datetime, state: dict, window_reset: datetime | None = None,
+                   codex_reset_at: datetime | None = None) -> list[str]:
+    """Today's plan; an open window (`window_reset` for Claude, `codex_reset_at` for Codex) delays that provider."""
     zone = timezone_for(config)
     today = now.astimezone(zone).date()
     plans = {}
@@ -500,7 +619,7 @@ def schedule_lines(config: Config, now: datetime, state: dict, window_reset: dat
         if success and success.astimezone(zone).date() == today:
             lines.append(f"{success.astimezone(zone):%H:%M} (done)")
         lines += [f"{t.astimezone(zone):%H:%M}" + (" (due now)" if due else "") for t, due in projected_pings(
-            now, config, success, attempt, window_reset if provider.name == "claude" else None)]
+            now, config, success, attempt, {"claude": window_reset, "codex": codex_reset_at}.get(provider.name))]
         plans[provider.name] = lines
     if not plans:
         plans[""] = [f"{t.astimezone(zone):%H:%M}" for t, _ in projected_pings(now, config, None)]
@@ -509,26 +628,44 @@ def schedule_lines(config: Config, now: datetime, state: dict, window_reset: dat
     return [f"{name}: {line}" for name, lines in plans.items() for line in (lines or ["(no more pings today)"])]
 
 
-def record_results(path: Path, results: dict[str, datetime]) -> None:
+_state_lock = threading.Lock()  # providers are scheduled on separate threads but share the state file
+
+
+def record_results(path: Path, results: dict[str, datetime], key: str = "last_success") -> None:
     if results:
-        state = read_state(path)
-        for name, when in results.items():
-            mark(state, name, "last_success", when)
-        write_state(path, state)
+        with _state_lock:
+            state = read_state(path)
+            for name, when in results.items():
+                mark(state, name, key, when)
+            write_state(path, state)
 
 
-def scheduler(config: Config, logger: logging.Logger, clock=_now, sleep=time.sleep, reader=None) -> None:
+def scheduler(config: Config, logger: logging.Logger, clock=_now, sleep=time.sleep, reader=None,
+              codex_reader=None) -> None:
+    enabled = tuple(p for p in config.providers if p.enabled)
+    if len(enabled) > 1:
+        # One loop per provider: one that keeps failing (and retrying) never holds up the other's schedule.
+        threads = [threading.Thread(target=scheduler, daemon=True,
+                                    args=(replace(config, providers=(p,)), logger, clock, sleep, reader, codex_reader))
+                   for p in enabled]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        return
     announced: dict[str, datetime | None] = {}
-    windows = WindowTracker(config, logger, reader)
+    trackers = {p.name: WindowTracker(config, logger, codex_reader if p.name == "codex" else reader, p.name)
+                for p in enabled}
     logger.info("%s scheduler: window source setting %s", _now().isoformat(timespec="seconds"), config.window_source)
     while True:
         try:
             now = clock()
             state = read_state(config.state_file)
             due = []
-            for provider in (p for p in config.providers if p.enabled):
+            for provider in enabled:
                 success, attempt = provider_times(state, provider.name)
                 target = next_ping(now, config, success, attempt)
+                windows = trackers[provider.name]
                 if target is not None and target <= now and windows.applies(provider.name):
                     # A ping is due: never fire inside a window opened by other use; wait for its reset instead.
                     target = next_ping(now, config, success, attempt, windows.read(now, state).reset)
@@ -541,13 +678,12 @@ def scheduler(config: Config, logger: logging.Logger, clock=_now, sleep=time.sle
                     due.append(provider)
             if due:
                 # Persist before running so a restart never duplicates a ping.
-                for provider in due:
-                    mark(state, provider.name, "last_attempt", now)
-                write_state(config.state_file, state)
+                record_results(config.state_file, {p.name: now for p in due}, "last_attempt")
                 results = perform(tuple(due), logger, sleep, clock, lambda moment: not in_night(moment, config))
                 record_results(config.state_file, results)
-                if "claude" in results and windows.applies("claude"):
-                    windows.verify_ping(results["claude"], clock(), read_state(config.state_file))
+                for name, when in results.items():
+                    if trackers[name].applies(name):
+                        trackers[name].verify_ping(when, clock(), read_state(config.state_file))
         except Exception as exc:
             logger.info("%s scheduler error %s: %s", _now().isoformat(timespec="seconds"), type(exc).__name__, exc)
         sleep(TICK_SECONDS)
@@ -562,22 +698,29 @@ def main(argv: list[str] | None = None) -> int:
         config = load_config(args.config)
         if args.command == "schedule":
             now, state = _now(), read_state(config.state_file)
-            reading = None
-            if any(p.name == "claude" and p.enabled for p in config.providers) and config.window_source != "off":
-                success, _ = provider_times(state, "claude")
-                reading = read_window(config, now, [success] if success else [])
-            print("\n".join(schedule_lines(config, now, state, reading.reset if reading else None)))
-            if reading is not None:
-                zone = timezone_for(config)
-                print(f"claude window: {'resets at ' + format(reading.reset.astimezone(zone), '%H:%M') if reading.reset else 'none open or unknown'}"
+            readings = {}
+            for provider in config.providers:
+                if not provider.enabled or config.window_source == "off":
+                    continue
+                success, _ = provider_times(state, provider.name)
+                events = [success] if success else []
+                readings[provider.name] = (read_codex_window(config, now, events, provider.binary)
+                                           if provider.name == "codex" else read_window(config, now, events))
+            resets = {name: reading.reset for name, reading in readings.items()}
+            print("\n".join(schedule_lines(config, now, state, resets.get("claude"), resets.get("codex"))))
+            zone = timezone_for(config)
+            for name, reading in readings.items():
+                print(f"{name} window: {'resets at ' + format(reading.reset.astimezone(zone), '%H:%M') if reading.reset else 'none open or unknown'}"
                       f" (source {reading.source}{'; ' + reading.note if reading.note else ''})")
             return 0
         logger = make_logger(config.log_file)
         if args.command == "ping-now":
             results = perform(config.providers, logger, allowed=lambda moment: not in_night(moment, config))
             record_results(config.state_file, results)
-            if "claude" in results and config.window_source != "off":
-                WindowTracker(config, logger).verify_ping(results["claude"], _now(), read_state(config.state_file))
+            for name, when in results.items():
+                tracker = WindowTracker(config, logger, name=name)
+                if tracker.applies(name):
+                    tracker.verify_ping(when, _now(), read_state(config.state_file))
         else:
             scheduler(config, logger)
     except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:

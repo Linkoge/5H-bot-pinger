@@ -6,7 +6,7 @@ night_cutoff = "02:00" # no ping (scheduled, catch-up or retry) starts from this
 timezone = "local" # or an IANA name such as "Europe/Tbilisi"
 log_file = "pinger.log"
 state_file = ".pinger-state.json"
-# How to read the real 5-hour Claude window so pings never land inside a window opened by other use:
+# How to read the real 5-hour windows (Claude and Codex) so pings never land inside a window opened by other use:
 # "auto" (usage endpoint, then local session timestamps), "usage", "local-sessions", or "off" (fixed schedule only).
 window_source = "auto"
 
@@ -18,7 +18,8 @@ binary = "claude"
 # effort = "medium" # Claude Code accepts low, medium, high, xhigh, and max (model-dependent)
 
 [codex]
+# Uses the ChatGPT login of the Codex CLI (`codex login`); API keys are never used.
 enabled = true
 binary = "codex"
-model = "luna"
+model = "gpt-6-luna"
 effort = "low" # Codex currently accepts low, medium, high, xhigh, and max

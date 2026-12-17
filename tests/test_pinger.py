@@ -408,7 +408,7 @@ def test_default_config_uses_cli_default_model(tmp_path):
 def test_deploy_migrates_haiku_config(tmp_path):
     root = Path(__file__).resolve().parent.parent
     text = (root / "scripts" / "deploy.sh").read_text()
-    block = text[text.index("if [ -e \"$config_file\" ] && grep"):text.index("write_unit\nsystemctl")]
+    block = text[text.index("if [ -e \"$config_file\" ] && grep"):text.index("# One-time: enable Codex")]
     cfg = tmp_path / "config.toml"
     cfg.write_text('start_time = "08:00"\n[claude]\nenabled = true\nmodel = "haiku"\neffort = "low"\n[codex]\nmodel = "luna"\neffort = "low"\n')
     subprocess.run(["sh", "-eu", "-c", block], env={"config_file": str(cfg), "PATH": os.environ["PATH"]}, check=True, timeout=60)

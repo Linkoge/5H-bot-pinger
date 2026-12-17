@@ -20,6 +20,13 @@ find_claude_dir() {
   if [ -n "$found" ]; then dirname -- "$found"; fi
 }
 
+# Directory holding the codex CLI (optional: a missing codex never fails the deploy).
+find_codex_dir() {
+  found=$(command -v codex 2>/dev/null || true)
+  if [ -z "$found" ] && [ -x "$HOME/.local/bin/codex" ]; then found=$HOME/.local/bin/codex; fi
+  if [ -n "$found" ]; then dirname -- "$found"; fi
+}
+
 write_unit() {
   mkdir -p "$unit_dir"
   # systemd user services get a minimal environment: set HOME and a PATH that finds claude.
@@ -27,7 +34,11 @@ write_unit() {
   if [ -z "$claude_dir" ]; then
     echo "WARNING: claude CLI not found; install it and log in, then redeploy" >&2
   fi
-  unit_path="${claude_dir:+$claude_dir:}$HOME/.local/bin:$HOME/.claude/local:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  codex_dir=$(find_codex_dir)
+  if [ -z "$codex_dir" ]; then
+    echo "WARNING: codex CLI not found; Codex pings will fail until it is installed (Claude is unaffected)" >&2
+  fi
+  unit_path="${claude_dir:+$claude_dir:}${codex_dir:+$codex_dir:}$HOME/.local/bin:$HOME/.claude/local:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
   # systemd treats % specially in unit files.
   unit_path=$(printf '%s' "$unit_path" | sed 's/%/%%/g')
   unit_home=$(printf '%s' "$HOME" | sed 's/%/%%/g')
